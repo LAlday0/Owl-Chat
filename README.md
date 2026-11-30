@@ -1,8 +1,7 @@
 # Owl Chat
 
-A real-time chat application with end-to-end encrypted messages. The server relays and
-stores ciphertext only and never holds the private keys, shared secret, or AES key. This is
-an educational proof of concept, not a production-secure messenger.
+A real time chat application with end to end encrypted messages. The server relays and
+stores ciphertext only and never holds the private keys, shared secret, or AES key
 
 ## Running
 
@@ -35,8 +34,8 @@ Environment variables: `PORT` (default 3000), `OWLCHAT_DB` (default `owlchat.db`
 ## Key agreement and message flow
 
 1. Each browser generates a fresh private exponent and public value using traditional
-   finite-field Diffie–Hellman with the 2048-bit safe-prime MODP group 14 from RFC 3526
-   (generator 2). The exponent remains in that browser; only the fixed-width public value is
+   finite field Diffie–Hellman with the 2048-bit safe-prime MODP group 14 from RFC 3526
+   (generator 2). The exponent remains in that browser; only the fixed width public value is
    sent to the server.
 2. The server pairs up to two clients with the same room name and relays their public keys.
    Once both browsers derive and acknowledge a key, the room is marked ready for messages.
@@ -58,7 +57,6 @@ Environment variables: `PORT` (default 3000), `OWLCHAT_DB` (default `owlchat.db`
   fingerprint verification or identity authentication in this demonstration.
 - CBC provides confidentiality but no integrity; tampering is not detected. A MAC or an
   authenticated-encryption mode would be required for integrity.
-- Written for learning: not hardened against side-channel (timing) attacks.
 - The traditional modular arithmetic is implemented with JavaScript `BigInt`; it is not
   constant-time and can briefly block the browser while large modular exponentiations run.
 - `crypto.subtle` only exists in a secure context, so the page must be served over
