@@ -12,12 +12,7 @@ const crypto = require('node:crypto');
 const aes = require('../public/aes.js');
 
 const hex = aes.bytesToHex;
-
-// The same derivation the client performs with crypto.subtle:
-// key = SHA-256(shared secret) truncated to 128 bits.
-function deriveAesKey(passphrase) {
-  return new Uint8Array(crypto.createHash('sha256').update(passphrase, 'utf8').digest()).slice(0, 16);
-}
+const TEST_KEY = new Uint8Array(16).fill(0x42);
 
 test('the S-box matches FIPS 197', () => {
   assert.strictEqual(aes.SBOX[0x00], 0x63);
@@ -83,27 +78,27 @@ test('PKCS#7 padding is applied and removed correctly', () => {
 });
 
 test('messages of any length survive a round trip', () => {
-  const key = deriveAesKey('a secret shared by two owls');
   const samples = ['', 'hi', 'exactly 16 bytes', 'a'.repeat(1000), 'unicode: 🦉 héllo'];
   for (const text of samples) {
-    const payload = aes.encryptMessage(text, key);
-    assert.strictEqual(aes.decryptMessage(payload, key), text);
+    const payload = aes.encryptMessage(text, TEST_KEY);
+    assert.strictEqual(aes.decryptMessage(payload, TEST_KEY), text);
   }
 });
 
 test('every message uses a fresh IV, so identical texts differ', () => {
-  const key = deriveAesKey('secret');
-  const first = aes.encryptMessage('same message', key);
-  const second = aes.encryptMessage('same message', key);
+  const first = aes.encryptMessage('same message', TEST_KEY);
+  const second = aes.encryptMessage('same message', TEST_KEY);
   assert.notStrictEqual(first.iv, second.iv);
   assert.notStrictEqual(first.ciphertext, second.ciphertext);
 });
 
 test('a wrong key does not reveal the message', () => {
-  const payload = aes.encryptMessage('top secret', deriveAesKey('right'));
+  const rightKey = new Uint8Array(16).fill(0x11);
+  const wrongKey = new Uint8Array(16).fill(0x22);
+  const payload = aes.encryptMessage('top secret', rightKey);
   let recovered = null;
   try {
-    recovered = aes.decryptMessage(payload, deriveAesKey('wrong'));
+    recovered = aes.decryptMessage(payload, wrongKey);
   } catch (e) {
     recovered = null; // padding check rejected it
   }
@@ -133,12 +128,8 @@ test('base64 helpers round trip', () => {
   }
 });
 
-test('the key derivation yields a 128-bit key', async () => {
-  const passphrase = 'a secret shared by two owls';
-  const key = deriveAesKey(passphrase);
-  assert.strictEqual(key.length, 16, 'the AES key is 128 bits');
-
-  // the browser derives the very same key through the Web Crypto API
-  const digest = await crypto.webcrypto.subtle.digest('SHA-256', new TextEncoder().encode(passphrase));
-  assert.strictEqual(hex(new Uint8Array(digest).slice(0, 16)), hex(key));
+test('CBC decryption rejects empty and partial-block ciphertext', () => {
+  const iv = new Uint8Array(16);
+  assert.throws(() => aes.decryptCbc(new Uint8Array(0), TEST_KEY, iv), /non-zero multiple/);
+  assert.throws(() => aes.decryptCbc(new Uint8Array(15), TEST_KEY, iv), /non-zero multiple/);
 });

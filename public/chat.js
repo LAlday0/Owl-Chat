@@ -1,26 +1,23 @@
 /*
- * Owl Chat client: all cryptography happens here, in the browser.
- *
- * A message is encrypted with AES-128-CBC before it is emitted over the socket
- * and decrypted only after it arrives on the other side. The server only ever
- * sees { username, iv, ciphertext }.
- *
- * For now the AES key is derived from a secret the two peers already share:
- * key = SHA-256(secret) truncated to 128 bits. The hash comes from the browser's
- * Web Crypto API - only AES itself is implemented from scratch in this project.
- * The Diffie-Hellman exchange that replaces this step is the next piece of the
- * project.
+ * Owl Chat client: the browser performs finite-field Diffie–Hellman key agreement and all message
+ * encryption/decryption. The server relays public keys and ciphertext only.
  */
 (function () {
   'use strict';
 
   let counter = 0;
+  let keyPair = null;
   let aesKey = null;
+  let sessionId = null;
+  let ready = false;
+  let generation = 0;
+  let desiredRoom = null;
+  let disconnectMessage = '';
   const history = [];
 
   const setup = document.getElementById('setup');
   const usernameInput = document.getElementById('username');
-  const passphraseInput = document.getElementById('passphrase');
+  const roomInput = document.getElementById('room');
   const joinButton = document.getElementById('join');
   const statusLabel = document.getElementById('status');
   const showCipher = document.getElementById('show-cipher');
@@ -29,11 +26,7 @@
   const messages = document.getElementById('messages');
 
   const socket = io({
-    auth: {
-      serverOffset: 0,
-      username: ''
-    },
-    //enable retries
+    auth: { username: '' },
     ackTimeout: 10000,
     retries: 3,
     autoConnect: false
@@ -41,17 +34,6 @@
 
   function setStatus(text) {
     statusLabel.textContent = text;
-  }
-
-  // key = SHA-256(shared secret), truncated to 128 bits.
-  // crypto.subtle is only available in a secure context (https:// or localhost).
-  async function deriveAesKey(passphrase) {
-    const subtle = window.crypto && window.crypto.subtle;
-    if (!subtle) {
-      throw new Error('Web Crypto is unavailable: open the page over https:// or on localhost.');
-    }
-    const digest = await subtle.digest('SHA-256', new TextEncoder().encode(passphrase));
-    return new Uint8Array(digest).slice(0, OwlAES.BLOCK_SIZE);
   }
 
   function scrollToBottom() {
@@ -68,23 +50,22 @@
 
   function renderMessage(entry) {
     const item = document.createElement('li');
-
     const author = document.createElement('span');
     author.className = 'author';
     author.textContent = (entry.username || 'anonymous owl') + ':';
     item.appendChild(author);
 
     const body = document.createElement('span');
-    if (aesKey) {
+    if (aesKey && entry.sessionId === sessionId) {
       try {
         body.textContent = OwlAES.decryptMessage(entry, aesKey);
-      } catch (e) {
+      } catch (error) {
         item.classList.add('locked');
-        body.textContent = '[cannot be decrypted with this secret]';
+        body.textContent = '[message could not be decrypted]';
       }
     } else {
       item.classList.add('locked');
-      body.textContent = '[encrypted - join with the shared secret to read]';
+      body.textContent = '[encrypted message from another session]';
     }
     item.appendChild(body);
 
@@ -105,77 +86,227 @@
     history.forEach(renderMessage);
   }
 
-  joinButton.addEventListener('click', async () => {
-    const username = usernameInput.value.trim();
-    const passphrase = passphraseInput.value;
-    if (!username || !passphrase) {
-      setStatus('A username and a shared secret are both required.');
+  function resetSession() {
+    generation++;
+    keyPair = null;
+    aesKey = null;
+    sessionId = null;
+    ready = false;
+    history.length = 0;
+    renderAll();
+  }
+
+  function beginJoin() {
+    if (!desiredRoom || !socket.connected) {
       return;
     }
 
+    resetSession();
+    const currentGeneration = generation;
     joinButton.disabled = true;
-    try {
-      aesKey = await deriveAesKey(passphrase);
-    } catch (e) {
-      setStatus(e.message);
-      return;
-    } finally {
-      joinButton.disabled = false;
-    }
-    socket.auth.username = username;
+    setStatus('Creating a fresh Diffie–Hellman key pair…');
 
+    OwlKeyExchange.createKeyPair().then((pair) => {
+      if (currentGeneration !== generation || !socket.connected) {
+        return;
+      }
+      keyPair = pair;
+      socket.emit('join room', {
+        room: desiredRoom.room,
+        publicKey: pair.publicKey
+      }, (error, response) => {
+        if (currentGeneration !== generation) {
+          return;
+        }
+        if (error) {
+          if (sessionId) {
+            return;
+          }
+          resetSession();
+          joinButton.disabled = false;
+          setStatus('Could not join the room: ' + error.message);
+          return;
+        }
+        if (!response || !response.ok) {
+          resetSession();
+          joinButton.disabled = false;
+          const errors = {
+            'room-full': 'That room already has two peers.',
+            'invalid-room': 'Room names must be 64 characters or fewer.',
+            'invalid-public-key': 'The room or public key was rejected.'
+          };
+          setStatus(errors[response && response.error] || 'Could not join the room.');
+          return;
+        }
+        if (!sessionId) {
+          setStatus(response.status === 'paired' ? 'Peer found; exchanging keys…' : 'Waiting for one peer to join…');
+        }
+      });
+    }).catch((error) => {
+      if (currentGeneration !== generation) {
+        return;
+      }
+      resetSession();
+      joinButton.disabled = false;
+      disconnectMessage = error.message;
+      setStatus(error.message);
+      socket.disconnect();
+    });
+  }
+
+  joinButton.addEventListener('click', () => {
+    const username = usernameInput.value.trim();
+    const room = roomInput.value.trim();
+    if (!username || !room) {
+      setStatus('A username and room name are required.');
+      return;
+    }
+    if (room.length > 64) {
+      setStatus('Room names must be 64 characters or fewer.');
+      return;
+    }
+
+    desiredRoom = { username: username, room: room };
+    socket.auth.username = username;
     if (socket.connected) {
-      renderAll();
+      beginJoin();
     } else {
+      joinButton.disabled = true;
+      setStatus('Connecting…');
       socket.connect();
     }
-    setStatus('Joined as ' + username + '. Messages are encrypted with AES-128-CBC.');
-    input.focus();
   });
 
   showCipher.addEventListener('change', renderAll);
 
-  form.addEventListener('submit', (e) => {
-    e.preventDefault();
-    if (!aesKey) {
-      setStatus('Join with a username and a shared secret before sending messages.');
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (!ready || !aesKey) {
+      setStatus('Wait until both peers have completed key exchange before sending.');
       return;
     }
     if (!input.value) {
       return;
     }
 
-    // encrypt before the message leaves the browser, with a fresh random IV
     const payload = OwlAES.encryptMessage(input.value, aesKey);
-    payload.username = socket.auth.username;
-
-    //compute unique offset
+    payload.sessionId = sessionId;
     const clientOffset = `${socket.id}-${counter++}`;
-    socket.emit('chat message', payload, clientOffset);
+    socket.emit('chat message', payload, clientOffset, (error, response) => {
+      if (error) {
+        setStatus('Message delivery failed: ' + error.message);
+        return;
+      }
+      if (!response || !response.ok) {
+        setStatus('The message was not accepted by the current room session.');
+      }
+    });
     input.value = '';
   });
 
-  socket.on('chat message', (payload, serverOffset) => {
+  socket.on('key exchange', async (offer) => {
+    const currentGeneration = generation;
+    const localKeyPair = keyPair;
+    if (!localKeyPair || !offer || typeof offer.sessionId !== 'string') {
+      return;
+    }
+
+    sessionId = offer.sessionId;
+    aesKey = null;
+    ready = false;
+    history.length = 0;
+    renderAll();
+    setStatus('Exchanging keys with ' + (offer.peerUsername || 'your peer') + '…');
+
+    try {
+      const derivedKey = await OwlKeyExchange.deriveAesKey(localKeyPair.privateKey, offer.peerPublicKey);
+      if (currentGeneration !== generation || sessionId !== offer.sessionId) {
+        return;
+      }
+      aesKey = derivedKey;
+      socket.emit('key ready', { sessionId: offer.sessionId }, (error, response) => {
+        if (currentGeneration !== generation || sessionId !== offer.sessionId) {
+          return;
+        }
+        if (ready) {
+          return;
+        }
+        if (error) {
+          resetSession();
+          setStatus('The key exchange timed out. Rejoin the room to try again.');
+          joinButton.disabled = false;
+          return;
+        }
+        if (!response || !response.ok) {
+          resetSession();
+          setStatus('The key exchange expired. Rejoin the room to try again.');
+          joinButton.disabled = false;
+          return;
+        }
+        if (!ready) {
+          setStatus('Key derived; waiting for your peer to finish…');
+        }
+      });
+    } catch (error) {
+      if (currentGeneration === generation && sessionId === offer.sessionId) {
+        resetSession();
+        joinButton.disabled = false;
+        disconnectMessage = 'Key exchange failed. Rejoin the room to try again.';
+        setStatus(disconnectMessage);
+        socket.disconnect();
+      }
+    }
+  });
+
+  socket.on('room ready', (notice) => {
+    if (!notice || notice.sessionId !== sessionId || !aesKey) {
+      return;
+    }
+    ready = true;
+    setStatus('Diffie–Hellman key established. Peer identity is not authenticated; messages use AES-128-CBC.');
+    input.focus();
+  });
+
+  socket.on('chat message', (payload) => {
+    if (!ready || !payload || payload.sessionId !== sessionId) {
+      return;
+    }
     const entry = {
       index: history.length,
       username: payload.username,
       iv: payload.iv,
-      ciphertext: payload.ciphertext
+      ciphertext: payload.ciphertext,
+      sessionId: payload.sessionId
     };
     history.push(entry);
     renderMessage(entry);
-    socket.auth.serverOffset = serverOffset;
   });
 
   socket.on('user connected', (username) => {
-    appendSystem((username || 'A user') + ' connected');
+    appendSystem((username || 'A user') + ' joined this room');
   });
 
-  socket.on('user disconnected', (username) => {
-    appendSystem((username || 'A user') + ' disconnected');
+  socket.on('peer disconnected', () => {
+    resetSession();
+    if (desiredRoom && socket.connected) {
+      setStatus('Your peer left. Establishing a new session…');
+      beginJoin();
+    }
   });
 
   socket.on('connect', () => {
     setup.classList.add('connected');
+    beginJoin();
+  });
+
+  socket.on('disconnect', () => {
+    resetSession();
+    setStatus(disconnectMessage || 'Connection lost; waiting to reconnect…');
+    disconnectMessage = '';
+  });
+
+  socket.on('connect_error', (error) => {
+    joinButton.disabled = false;
+    setStatus('Could not connect: ' + error.message);
   });
 })();

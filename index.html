@@ -28,9 +28,9 @@
   <body>
     <div id="setup">
       <input id="username" autocomplete="off" placeholder="username" />
-      <input id="passphrase" type="password" autocomplete="off" placeholder="shared secret" />
+      <input id="room" autocomplete="off" placeholder="room name (same for both peers)" />
       <button id="join">Join</button>
-      <span id="status">Enter a username and the secret shared with your peer.</span>
+      <span id="status">Choose a username and room to pair with one other peer.</span>
       <label><input id="show-cipher" type="checkbox" /> show ciphertext</label>
     </div>
     <ul id="messages"></ul>
@@ -39,6 +39,7 @@
     </form>
 <script src="/socket.io/socket.io.js"></script>
 <script src="/aes.js"></script>
+<script src="/key-exchange.js"></script>
 <script src="/chat.js"></script>
   </body>
 </html>
